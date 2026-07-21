@@ -1,0 +1,125 @@
+# ──────────────────────────────────────────────────────────────
+# Medusa E-commerce Stack
+# ──────────────────────────────────────────────────────────────
+# Services:
+#   1. postgres      — PostgreSQL (dedicado Medusa, puerto host 5433)
+#   2. redis         — Cache / cola de trabajos (solo red interna)
+#   3. medusa-backend — MedusaJS e-commerce engine
+#   4. storefront    — Next.js storefront (build en tiempo de imagen)
+#
+# Networks: ecom-network (aislada de airbnb-net)
+# Proyecto: medusa-store
+# ──────────────────────────────────────────────────────────────
+
+networks:
+  ecom-network:
+    name: ecom-network
+    driver: bridge
+
+volumes:
+  medusa-postgres-data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /opt/medusa-store/data/postgres
+  medusa-redis-data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /opt/medusa-store/data/redis
+
+services:
+  # ─── 1. PostgreSQL (instancia dedicada Medusa) ────────────
+  postgres:
+    image: postgres:15-alpine
+    container_name: medusa-postgres
+    restart: unless-stopped
+    networks:
+      - ecom-network
+    volumes:
+      - medusa-postgres-data:/var/lib/postgresql/data
+      - /opt/medusa-store/data/logs/postgres:/var/log/postgresql
+    environment:
+      POSTGRES_USER: medusa
+      POSTGRES_PASSWORD: ${MEDUSA_DB_PASSWORD:?err}
+      POSTGRES_DB: medusa_store
+    ports:
+      - "5433:5432"  # Host 5433 → DBeaver/Herramientas externas
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U medusa -d medusa_store"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ─── 2. Redis (caché + cola de trabajos) ─────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: medusa-redis
+    restart: unless-stopped
+    networks:
+      - ecom-network
+    volumes:
+      - medusa-redis-data:/data
+      - /opt/medusa-store/data/logs/redis:/var/log/redis
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ─── 3. Medusa Backend ───────────────────────────────────
+  medusa-backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    image: medusa-backend:local
+    container_name: medusa-backend
+    restart: unless-stopped
+    networks:
+      - ecom-network
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    ports:
+      - "9000:9000"
+    volumes:
+      - /opt/medusa-store/data/logs/medusa-backend:/app/logs
+      - ./backend/medusa-config.js:/app/medusa-config.js
+    environment:
+      DATABASE_URL: postgres://medusa:${MEDUSA_DB_PASSWORD:?err}@postgres:5432/medusa_store
+      REDIS_URL: redis://redis:6379
+      NODE_ENV: production
+      PORT: 9000
+      JWT_SECRET: ${MEDUSA_JWT_SECRET:?err}
+      COOKIE_SECRET: ${MEDUSA_COOKIE_SECRET:?err}
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:9000/health"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  # ─── 4. Next.js Storefront ───────────────────────────────
+  storefront:
+    build:
+      context: ./storefront
+      dockerfile: Dockerfile
+    image: medusa-storefront:local
+    container_name: medusa-storefront
+    restart: unless-stopped
+    networks:
+      - ecom-network
+    depends_on:
+      - medusa-backend
+    ports:
+      - "3000:3000"
+    volumes:
+      - /opt/medusa-store/data/logs/storefront:/app/logs
+    environment:
+      NODE_ENV: production
+      NEXT_PUBLIC_MEDUSA_BACKEND_URL: http://medusa-backend:9000
+      MEDUSA_BACKEND_URL: http://medusa-backend:9000
